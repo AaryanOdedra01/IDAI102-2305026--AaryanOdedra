@@ -7,8 +7,6 @@ Python Programming Summative Assessment · Scenario 1
 
 ShopImpact is a conscious shopping dashboard. It estimates the carbon impact of purchases, shows how those estimates add up over a month, and suggests options such as buying second-hand, repairing an item, or choosing refurbished electronics.
 
-![ShopImpact dashboard showing monthly spending, estimated emissions, and the two Turtle drawings](docs/screenshots/shopimpact-dashboard.png)
-
 ## What the app does
 
 - **Live estimate.** Choose a product type and enter a price in rupees to see an estimate before logging a purchase. Add the brand or shop name to identify the entry in your purchase log.
