@@ -27,10 +27,10 @@ The factors are illustrative values for the assessment. The model uses price and
 
 `app.py` uses Python and Streamlit to calculate estimates, display the dashboard, and store purchase records as dictionaries in a list. Purchases are dated in India Standard Time. The log lives in the current Streamlit session, so starting a new session clears it.
 
-`turtle_badge.py` uses the same drawing commands to create the leaf and sprout in desktop Turtle and in the browser. The header uses an ImageGen illustration and the Baskervville typeface. [Font license](assets/fonts/OFL.txt)
+`turtle_badge.py` uses the same drawing commands to create the leaf and sprout in desktop Turtle and in the browser. The header uses an ImageGen illustration and the Baskervville typeface. [Font license](Baskervville-OFL.txt)
 
 ## Project evidence
 
-- [Design plan and wireframes](docs/design-plan.md)
-- [Test evidence](docs/testing.md)
+- [Design plan and wireframes](design-plan.md)
+- [Test evidence](testing.md)
 - [Mobile screenshot](shopimpact-mobile.png)
