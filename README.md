@@ -1,11 +1,13 @@
 ShopImpact
 
-**Live Streamlit app** : 
+**Live Streamlit app** :
 
 **Aaryan Odedra** · IBCP Year 1 · CRS Artificial Intelligence  
 Python Programming Summative Assessment · Scenario 1
 
 ShopImpact is a conscious shopping dashboard. It estimates the carbon impact of purchases, shows how those estimates add up over a month, and suggests options such as buying second-hand, repairing an item, or choosing refurbished electronics.
+
+![ShopImpact dashboard showing monthly spending, estimated emissions, and the two Turtle drawings](docs/screenshots/shopimpact-dashboard.png)
 
 ## What the app does
 
