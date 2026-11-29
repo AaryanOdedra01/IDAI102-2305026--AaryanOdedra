@@ -2,7 +2,7 @@
 
 import math
 from base64 import b64encode
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 
@@ -164,6 +164,138 @@ def leaf_svg():
 def sprout_svg():
     """Return the Low Impact Shopper sprout as a responsive SVG."""
     return _svg(draw_sprout, "Turtle sprout badge")
+import csv
+import io
+import json
+import math
+import re
+from datetime import date
+from uuid import UUID, uuid4
+
+
+MAX_PURCHASES = 1000
+MAX_BACKUP_BYTES = 1_000_000
+MAX_PRICE = 1_000_000_000
+
+
+def _purchase_date(value):
+    if type(value) is date:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ValueError("Use a valid purchase date in YYYY-MM-DD format.")
+
+
+def normalize_purchases(records, product_types):
+    """Return validated copies with stable IDs and recalculated impact values."""
+    if not isinstance(records, list):
+        raise ValueError("The backup must contain a list of purchases.")
+    if len(records) > MAX_PURCHASES:
+        raise ValueError(f"A backup can contain up to {MAX_PURCHASES:,} purchases.")
+
+    purchases = []
+    identifiers = set()
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ValueError(f"Purchase {index} must be an object with purchase details.")
+        category = record.get("product_type")
+        if not isinstance(category, str) or category not in product_types:
+            raise ValueError(f"Purchase {index} has an unrecognized product type.")
+        price = record.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            raise ValueError(f"Purchase {index} needs a numeric price.")
+        if not 0 < price <= MAX_PRICE or not math.isfinite(price):
+            raise ValueError(f"Purchase {index} needs a price above ₹0 and at most ₹1,000,000,000.")
+        brand = record.get("brand")
+        if not isinstance(brand, str) or not brand.strip() or len(brand.strip()) > 120:
+            raise ValueError(f"Purchase {index} needs a brand or seller between 1 and 120 characters.")
+        try:
+            purchased_on = _purchase_date(record.get("date"))
+        except ValueError as error:
+            raise ValueError(f"Purchase {index}: {error}") from error
+
+        identifier = record.get("id")
+        try:
+            identifier = str(UUID(identifier))
+        except (ValueError, TypeError, AttributeError):
+            identifier = str(uuid4())
+        if identifier in identifiers:
+            identifier = str(uuid4())
+        identifiers.add(identifier)
+        purchases.append({
+            "id": identifier,
+            "product_type": category,
+            "price": price,
+            "brand": brand.strip(),
+            "date": purchased_on,
+            "impact": price * product_types[category]["factor"],
+        })
+    return purchases
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"The backup contains an invalid numeric value ({value}).")
+
+
+def load_backup(raw_bytes, product_types):
+    """Read a version 1 JSON backup or a legacy JSON purchase list atomically."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError("Select a JSON backup file to restore.")
+    if len(raw_bytes) > MAX_BACKUP_BYTES:
+        raise ValueError("Choose a backup smaller than 1 MB.")
+    try:
+        document = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Choose a valid UTF-8 JSON backup file.") from error
+    if isinstance(document, dict):
+        if type(document.get("version")) is not int or document["version"] != 1:
+            raise ValueError("This backup version is unsupported. Use a ShopImpact version 1 backup.")
+        document = document.get("purchases")
+    return normalize_purchases(document, product_types)
+
+
+def make_backup(purchases):
+    """Return a version 1 JSON download with ISO dates and the record IDs."""
+    if len(purchases) > MAX_PURCHASES:
+        raise ValueError(f"A backup can contain up to {MAX_PURCHASES:,} purchases.")
+    records = [{**purchase, "date": _purchase_date(purchase.get("date")).isoformat()}
+               for purchase in purchases]
+    try:
+        content = json.dumps({"version": 1, "purchases": records},
+                             ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError("The purchase log contains a value that cannot be saved.") from error
+    if len(content) > MAX_BACKUP_BYTES:
+        raise ValueError("The backup is larger than 1 MB.")
+    return content
+
+
+def _spreadsheet_text(value):
+    """Keep seller labels that resemble formulas as literal spreadsheet text."""
+    text = str(value)
+    if text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
+        return "'" + text
+    return text
+
+
+def make_csv(purchases):
+    """Return an Excel-compatible CSV download with literal seller labels."""
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(("ID", "Date", "Product type", "Brand or seller", "Price (INR)", "Estimated kg CO2e"))
+    for purchase in purchases:
+        writer.writerow((
+            _spreadsheet_text(purchase.get("id", "")),
+            _purchase_date(purchase.get("date")).isoformat(),
+            _spreadsheet_text(purchase["product_type"]),
+            _spreadsheet_text(purchase["brand"]),
+            purchase["price"],
+            purchase["impact"],
+        ))
+    return buffer.getvalue().encode("utf-8-sig")
 
 
 PRODUCT_TYPES = {
@@ -302,7 +434,6 @@ def data_uri(mime, data):
     return f"data:{mime};base64,{b64encode(data).decode('ascii')}"
 
 
-@st.cache_data(show_spinner=False)
 def header_assets():
     styles = HEADER_CSS.replace("FONT_REGULAR", f"data:font/woff2;base64,{FONT_REGULAR}")
     styles = styles.replace("FONT_ITALIC", f"data:font/woff2;base64,{FONT_ITALIC}")
@@ -314,188 +445,404 @@ def botanical_image(drawing, alt=""):
     return f'<img src="{uri}" alt="{escape(alt, quote=True)}">'
 
 
-def render_header():
-    styles, photo = header_assets()
-    st.html(f"""<style>{styles}</style>
-        <div class="journal-top">
-            <div class="wordmark"><i class="brand-leaf" aria-hidden="true"></i>ShopImpact</div>
-            <nav aria-label="Page sections"><a href="#log-a-purchase" target="_self">Log a purchase</a>
-            <a href="#monthly-dashboard" target="_self">Monthly impact</a>
-            <a href="#monthly-badges" target="_self">Badges</a></nav>
-        </div>
-        <header class="journal-hero">
-            <div class="hero-copy"><h1>Your shopping<br><em>footprint</em></h1>
-            <p>Explore the impact of what you buy and find ways to tread a little lighter.</p>
-            <div class="byline">
-                <div><strong>By Aaryan Odedra</strong>
-                <span>IBCP Year 1 · CRS Artificial Intelligence</span>
-                <span>Python Programming Summative Assessment</span></div>
-            </div></div>
-            <img class="hero-photo" src="{photo}" alt="A repaired green garment, a linen market bag and an olive branch in afternoon light.">
-        </header>""")
+SELLER_EXAMPLES = {
+    "New clothing": ("Uniqlo", "local clothes shop", "campus shop"),
+    "Second-hand clothing": ("thrift shop", "clothing swap", "resale seller"),
+    "New shoes": ("Nike", "sports shop", "local shoe shop"),
+    "Repaired shoes": ("local cobbler", "shoe repair stall", "repair workshop"),
+    "New electronics": ("Samsung", "electronics shop", "campus store"),
+    "Refurbished electronics": ("refurbisher", "used-device shop", "repair centre"),
+}
+COMPARISON_PAIRS = {
+    "Clothing": ("New clothing", "Second-hand clothing"),
+    "Shoes": ("New shoes", "Repaired shoes"),
+    "Electronics": ("New electronics", "Refurbished electronics"),
+}
+
+
+def render_shell():
+    styles, _ = header_assets()
+    st.html(f"""<style>{styles}</style><div class="journal-top">
+        <div class="wordmark"><i class="brand-leaf" aria-hidden="true"></i>ShopImpact</div>
+        <span class="masthead-credit">Aaryan Odedra · IBCP Year 1</span></div>""")
+
+
+def page_heading(title, description):
+    st.html(f'<div class="page-heading"><h1>{escape(title)}</h1><p>{escape(description)}</p></div>')
+
+
+def remember_draft(field):
+    st.session_state.purchase_draft[field] = st.session_state[f"entry_{field}"]
+
+
+def select_month(today):
+    months = {today.replace(day=1)}
+    months.update(purchase["date"].replace(day=1) for purchase in st.session_state.purchases)
+    options = sorted(months, reverse=True)
+    selected = st.session_state.selected_month
+    if selected not in months:
+        selected = options[0]
+        st.session_state.selected_month = selected
+    st.session_state.active_month = selected
+    st.selectbox("Month", options, index=options.index(selected),
+                 format_func=lambda value: value.strftime("%B %Y"),
+                 key="active_month", on_change=remember_month)
+    return purchases_for_month(st.session_state.purchases, st.session_state.selected_month)
+
+
+def remember_month():
+    st.session_state.selected_month = st.session_state.active_month
 
 
 def render_purchase_entry(today):
-    inputs, suggestions = st.columns([1.5, 1], gap="medium")
-    with inputs, st.container(border=True, key="entry_card"):
-        st.subheader("Log a purchase", anchor="log-a-purchase")
-        product_type = st.selectbox("Product type", PRODUCT_TYPES, key="product_type")
-        price_col, brand_col = st.columns(2)
-        with price_col:
-            price = st.number_input("Price (₹)", min_value=0.0, value=None, step=1.0,
-                                    format="%.2f", placeholder="Enter price", key="price")
-        with brand_col:
-            brand = st.text_input("Brand", max_chars=60, placeholder="Enter a brand or seller", key="brand")
-
-        preview = "—" if price is None else f"{format_impact(estimate_impact(product_type, price))} kg CO₂e"
+    with st.container(border=True, key="entry_card"):
+        st.subheader("Log a purchase")
+        draft = st.session_state.purchase_draft
+        for field, value in draft.items():
+            st.session_state.setdefault(f"entry_{field}", value)
+        product_type = st.selectbox(
+            "Product type", tuple(PRODUCT_TYPES), key="entry_product_type",
+            on_change=remember_draft, args=("product_type",),
+        )
+        price = st.number_input(
+            "Price (₹)", min_value=0.0, max_value=1_000_000_000.0, step=1.0,
+            format="%.2f", placeholder="Enter price", key="entry_price",
+            on_change=remember_draft, args=("price",),
+        )
+        brand = st.text_input(
+            "Brand or seller", max_chars=120, key="entry_brand",
+            placeholder=f"e.g. {SELLER_EXAMPLES[product_type][0]}",
+            on_change=remember_draft, args=("brand",),
+        )
+        st.caption("Examples or keywords · " + " · ".join(SELLER_EXAMPLES[product_type]))
+        purchased_on = st.date_input(
+            "Purchase date", min_value=date(2000, 1, 1), max_value=today,
+            key="entry_date", on_change=remember_draft, args=("date",),
+        )
         with st.container(key="estimate_strip"):
-            preview_col, button_col = st.columns([3, 2], vertical_alignment="center")
-            with preview_col:
-                st.metric("Live impact estimate", preview)
-            with button_col:
-                logged = st.button("Log purchase", type="primary", key="log_purchase", width="stretch")
-        st.caption("Estimates use illustrative carbon factors for each product type.")
-        if logged:
-            try:
-                purchase = make_purchase(product_type, price, brand, today)
-            except ValueError as error:
-                st.error(str(error))
-            else:
-                st.session_state.purchases.append(purchase)
-                st.session_state.month = today.replace(day=1)
-                st.success("Purchase added to this month's dashboard.")
+            st.markdown(f"**Selected product · {product_type}**")
+            preview = "—" if price is None else f"{format_impact(estimate_impact(product_type, price))} kg CO₂e"
+            st.metric("Live impact estimate", preview)
+            if st.button("Log purchase", type="primary", key="log_purchase", width="stretch"):
+                try:
+                    purchase = make_purchase(product_type, price, brand, purchased_on)
+                    st.session_state.purchases = normalize_purchases(
+                        [*st.session_state.purchases, purchase], PRODUCT_TYPES)
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    st.session_state.selected_month = purchased_on.replace(day=1)
+                    st.success("Purchase saved. Your monthly totals have updated.")
+        st.caption("Brand names identify your purchases. Estimates use category and price.")
 
-    with suggestions, st.container(border=True, key="alternatives_card"):
-        category = PRODUCT_TYPES[product_type]
-        motif = sprout_svg() if category["lower_impact"] else leaf_svg()
-        st.html(f'<div class="advice-heading"><h2>Greener alternatives</h2>'
-                f'<div class="advice-art" aria-hidden="true">{botanical_image(motif)}</div></div>')
-        st.write(f"Ideas for **{product_type.lower()}**")
-        for alternative in category["alternatives"]:
-            st.markdown(f"- {alternative}")
-        st.caption(f"Fictional seller example · {category['example_seller']}")
-        tip = SHOPPING_TIPS[len(st.session_state.purchases) % len(SHOPPING_TIPS)]
-        with st.container(key="journal_tip"):
-            st.caption(f"Shopping tip · {tip}")
-
-
-def render_badges(purchases):
-    badges = earned_badges(purchases)
-    summary = summarize_purchases(purchases)
-
-    st.subheader("Monthly badges", anchor="monthly-badges")
-    if summary["lower_impact_count"]:
-        drawings = botanical_image(leaf_svg(), "Turtle leaf badge")
-        if "Low Impact Shopper" in badges:
-            drawings += botanical_image(sprout_svg(), "Turtle sprout badge")
-        st.html(f'<figure class="specimens">{drawings}</figure>')
-        if "Low Impact Shopper" in badges:
-            st.caption("You unlocked the Turtle leaf and sprout this month.")
-        else:
-            st.caption("Turtle leaf unlocked for choosing repair, resale, or refurbishment.")
-    st.markdown("**Eco Saver**")
-    st.caption("Log at least 3 purchases and keep the month's estimated impact at or below 15 kg CO₂e.")
-    if "Eco Saver" in badges:
-        st.success("Eco Saver earned")
-
-    st.markdown("**Low Impact Shopper**")
-    st.caption("Log at least 3 second-hand, repaired, or refurbished purchases in the month.")
-    if "Low Impact Shopper" in badges:
-        st.success("Low Impact Shopper earned")
-    else:
-        st.progress(summary["lower_impact_count"] / BADGE_MIN_PURCHASES,
-                    text=f"{summary['lower_impact_count']} of {BADGE_MIN_PURCHASES} qualifying purchases")
 
 def render_table(headers, rows):
-    """Render a readable table and escape user-entered cell values."""
     header_cells = "".join(f'<th scope="col">{escape(header)}</th>' for header in headers)
     table_rows = []
     for row in rows:
         cells = "".join(f"<td>{escape(str(cell))}</td>" for cell in row)
         table_rows.append(f"<tr>{cells}</tr>")
-    st.html(f'<div class="table-scroll" tabindex="0">'
-            f'<table class="shopimpact-table"><thead><tr>{header_cells}</tr></thead>'
-            f'<tbody>{"".join(table_rows)}</tbody></table></div>')
+    st.html(f'<div class="table-scroll" tabindex="0"><table class="shopimpact-table">'
+            f'<thead><tr>{header_cells}</tr></thead><tbody>{"".join(table_rows)}</tbody></table></div>')
 
 
 def render_impact_chart(purchases):
-    impact_by_type = {}
+    impacts = {}
     for purchase in purchases:
-        product_type = purchase["product_type"]
-        impact_by_type[product_type] = impact_by_type.get(product_type, 0) + purchase["impact"]
-
-    max_impact = max(impact_by_type.values()) or 1
+        category = purchase["product_type"]
+        impacts[category] = impacts.get(category, 0) + purchase["impact"]
+    maximum = max(impacts.values(), default=1) or 1
     bars = []
-    for product_type, impact in sorted(impact_by_type.items(), key=lambda item: item[1], reverse=True):
-        width = 100 * (impact / max_impact)
-        bars.append(f'<li><span>{escape(product_type)}</span>'
-                    f'<span class="track" aria-hidden="true"><span class="bar" style="width:{width:.2f}%"></span></span>'
+    for category, impact in sorted(impacts.items(), key=lambda item: item[1], reverse=True):
+        width = 100 * impact / maximum
+        bars.append(f'<li><span>{escape(category)}</span><span class="track" aria-hidden="true">'
+                    f'<span class="bar" style="width:{width:.2f}%"></span></span>'
                     f'<strong>{format_impact(impact)}</strong></li>')
     st.markdown("**Estimated impact by product type (kg CO₂e)**")
     st.html(f'<ul class="impact-chart" aria-label="Estimated kg CO₂e by product type">{"".join(bars)}</ul>')
 
 
-def render_dashboard(today):
-    dashboard, badge_card = st.columns([1.5, 1], gap="medium")
+def render_totals(purchases):
+    summary = summarize_purchases(purchases)
+    with st.container(key="monthly_totals"):
+        spend, impact, count = st.columns([1.15, 1.45, 0.8])
+        spend.metric("Total spend", f"₹{summary['spend']:,.2f}")
+        impact.metric("Est. impact", f"{format_impact(summary['impact'])} kg CO₂e")
+        count.metric("Purchases", summary["count"])
+
+
+def tracker_page():
+    today = datetime.now(INDIA_TIME).date()
+    _, photo = header_assets()
+    st.html(f"""<header class="journal-hero">
+        <div class="hero-copy"><h1>Your shopping<br><em>footprint</em></h1>
+        <p>Track what you buy. Find room for repair, reuse and a lighter footprint.</p>
+        <div class="byline"><div><strong>By Aaryan Odedra</strong>
+        <span>IBCP Year 1 · CRS Artificial Intelligence</span>
+        <span>Python Programming Summative Assessment</span></div></div></div>
+        <img class="hero-photo" src="{photo}" alt="A repaired green garment, linen market bag and olive branch.">
+        </header>""")
+    entry, dashboard = st.columns([1, 1.3], gap="medium")
+    with entry:
+        render_purchase_entry(today)
     with dashboard, st.container(border=True, key="month_card"):
-        heading, controls = st.columns([3, 2], vertical_alignment="center")
-        with heading:
-            st.subheader("Monthly dashboard", anchor="monthly-dashboard")
-        with controls:
-            if st.button("Load sample purchases", key="load_sample", width="stretch",
-                         disabled=st.session_state.sample_loaded):
-                st.session_state.purchases.extend(demo_purchases(today))
+        st.subheader("Monthly dashboard")
+        if st.button("Load sample purchases", key="load_sample", disabled=st.session_state.sample_loaded):
+            try:
+                combined = normalize_purchases(
+                    [*st.session_state.purchases, *demo_purchases(today)], PRODUCT_TYPES)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.session_state.purchases = combined
                 st.session_state.sample_loaded = True
-                st.session_state.month = today.replace(day=1)
+                st.session_state.selected_month = today.replace(day=1)
                 st.rerun()
-
-        all_purchases = st.session_state.purchases
-        months = {today.replace(day=1)}
-        months.update(purchase["date"].replace(day=1) for purchase in all_purchases)
-        month = st.selectbox("Month", sorted(months, reverse=True),
-                             format_func=lambda value: value.strftime("%B %Y"), key="month")
-        purchases = purchases_for_month(all_purchases, month)
-        summary = summarize_purchases(purchases)
-        with st.container(key="monthly_totals"):
-            spend, impact, count = st.columns([1.15, 1.45, 0.8])
-            spend.metric("Total spend", f"₹{summary['spend']:,.2f}")
-            impact.metric("Est. impact", f"{format_impact(summary['impact'])} kg CO₂e")
-            count.metric("Purchases", summary["count"])
-
-        if st.session_state.sample_loaded:
-            st.caption("Sample purchases are included in the current and previous months.")
+        purchases = select_month(today)
+        render_totals(purchases)
         if purchases:
             render_impact_chart(purchases)
-            with st.expander("View purchase log"):
-                render_table(("Date", "Product type", "Brand", "Price (₹)", "Est. kg CO₂e"), [
-                    (purchase["date"], purchase["product_type"], purchase["brand"],
-                     f"{purchase['price']:,.2f}", format_impact(purchase["impact"]))
-                    for purchase in sorted(purchases, key=lambda item: item["date"], reverse=True)
-                ])
         else:
-            st.info("Log a purchase or load samples to see this month's impact chart.")
+            st.info("Your monthly dashboard starts with your first purchase. You can also load samples.")
+        if st.session_state.sample_loaded:
+            st.caption("Fictional samples are included in the current and previous month.")
+        st.caption("Explore Greener choices to compare options, and Progress for badges and monthly goals.")
+        st.download_button("Download monthly CSV", make_csv(purchases), "shopimpact-month.csv",
+                           "text/csv", disabled=not purchases)
 
-    with badge_card, st.container(border=True, key="badges_card"):
-        render_badges(purchases)
+
+def choices_page():
+    page_heading("A little more life in what you buy",
+                 "Compare a purchase with second-hand, repaired or refurbished options.")
+    compare, advice = st.columns([1.3, 1], gap="medium")
+    with compare, st.container(border=True, key="comparison_card"):
+        st.subheader("Compare two choices")
+        family = st.selectbox("Product family", tuple(COMPARISON_PAIRS), key="compare_family")
+        original, alternative = COMPARISON_PAIRS[family]
+        left, right = st.columns(2)
+        with left:
+            first_price = st.number_input(f"{original} price (₹)", min_value=0.0, max_value=1e9,
+                                         value=1000.0, step=50.0, key="comparison_original")
+        with right:
+            second_price = st.number_input(f"{alternative} price (₹)", min_value=0.0, max_value=1e9,
+                                          value=400.0, step=50.0, key="comparison_alternative")
+        first = estimate_impact(original, first_price)
+        second = estimate_impact(alternative, second_price)
+        left.metric(original, f"{format_impact(first)} kg CO₂e")
+        right.metric(alternative, f"{format_impact(second)} kg CO₂e")
+        difference = first - second
+        if difference >= 0:
+            st.success(f"The {alternative.lower()} option is estimated {format_impact(difference)} kg CO₂e lower.")
+        else:
+            st.info(f"At these prices, the {alternative.lower()} estimate is {format_impact(-difference)} kg CO₂e higher.")
+        st.caption("This compares illustrative price-based estimates. Materials, condition and transport affect actual emissions.")
+    with advice, st.container(border=True, key="alternatives_card"):
+        st.html(f'<div class="advice-heading"><h2>Greener alternatives</h2>'
+                f'<div class="advice-art">{botanical_image(sprout_svg())}</div></div>')
+        for tip in PRODUCT_TYPES[original]["alternatives"]:
+            st.markdown(f"- {tip}")
+        st.markdown("**Useful search keywords**")
+        st.write(" · ".join(SELLER_EXAMPLES[alternative]))
+        st.caption("Use the actual brand, shop or seller in your purchase log.")
+    st.subheader("Before your next purchase")
+    first, second, third = st.columns(3)
+    for column, title, body in (
+        (first, "Use what you have", "Check for an item you can mend, borrow or adapt before buying another."),
+        (second, "Ask about repair", "Find out whether replacement parts, repairs or a warranty are available."),
+        (third, "Give it another owner", "Swap, resell or donate a usable item when it no longer works for you."),
+    ):
+        with column, st.container(border=True):
+            st.markdown(f"**{title}**")
+            st.write(body)
+
+
+def save_goals():
+    st.session_state.monthly_goals = {
+        "spend": st.session_state.goal_spend,
+        "impact": st.session_state.goal_impact,
+    }
+
+
+def progress_page():
+    page_heading("See your habits take root", "Track your monthly goals and the choices behind your badges.")
+    purchases = select_month(datetime.now(INDIA_TIME).date())
+    summary = summarize_purchases(purchases)
+    goals, badges = st.columns([1.2, 1], gap="medium")
+    with goals, st.container(border=True):
+        st.subheader("Monthly goals")
+        values = st.session_state.monthly_goals
+        with st.form("goals"):
+            st.number_input("Spending goal (₹)", min_value=1.0, max_value=1e9,
+                            value=values["spend"], key="goal_spend")
+            st.number_input("Estimated impact goal (kg CO₂e)", min_value=0.01, max_value=1e9,
+                            value=values["impact"], key="goal_impact")
+            if st.form_submit_button("Save goals", on_click=save_goals):
+                st.success("Monthly goals saved for this session.")
+        values = st.session_state.monthly_goals
+        for label, amount, limit, unit in (
+            ("Spending", summary["spend"], values["spend"], "₹"),
+            ("Estimated impact", summary["impact"], values["impact"], "kg CO₂e"),
+        ):
+            st.progress(min(amount / limit, 1.0),
+                        text=f"{label} · {format_impact(amount)} / {format_impact(limit)} {unit}")
+            if amount > limit:
+                st.caption(f"{label} is {format_impact(amount - limit)} {unit} above your goal.")
+        share = 100 * summary["lower_impact_count"] / summary["count"] if summary["count"] else 0
+        st.metric("Repair, resale or refurbishment", f"{share:.0f}% of purchases")
+    with badges, st.container(border=True, key="badges_card"):
+        st.subheader("Monthly badges")
+        earned = earned_badges(purchases)
+        illustrations = ""
+        if summary["lower_impact_count"]:
+            illustrations = botanical_image(leaf_svg(), "Turtle leaf badge")
+        if "Low Impact Shopper" in earned:
+            illustrations += botanical_image(sprout_svg(), "Turtle sprout badge")
+        if illustrations:
+            st.html(f'<figure class="specimens">{illustrations}</figure>')
+        for name, rule in (
+            ("Eco Saver", "At least 3 purchases and a monthly estimate of 15 kg CO₂e or less."),
+            ("Low Impact Shopper", "At least 3 second-hand, repaired or refurbished purchases this month."),
+        ):
+            st.markdown(f"**{name}**")
+            st.caption(rule)
+            if name in earned:
+                st.success(f"{name} earned")
+        if "Low Impact Shopper" not in earned:
+            count = summary["lower_impact_count"]
+            st.progress(count / 3, text=f"{count} of 3 qualifying purchases")
+        if not illustrations:
+            st.info("Your first repair, resale or refurbishment purchase unlocks the Turtle leaf.")
+    st.subheader("Month by month")
+    months = sorted({item["date"].replace(day=1) for item in st.session_state.purchases}, reverse=True)
+    if months:
+        rows = []
+        for month in months:
+            result = summarize_purchases(purchases_for_month(st.session_state.purchases, month))
+            rows.append((month.strftime("%B %Y"), result["count"], f"₹{result['spend']:,.2f}",
+                         format_impact(result["impact"]), result["lower_impact_count"]))
+        render_table(("Month", "Purchases", "Spend", "Est. kg CO₂e", "Qualifying choices"), rows)
+    else:
+        st.info("Log a purchase on Tracker to start your monthly history.")
+
+
+def purchase_label(purchase):
+    return f"{purchase['date'].isoformat()} · {purchase['product_type']} · {purchase['brand']} · ₹{purchase['price']:,.2f}"
+
+
+def history_page():
+    page_heading("Your purchase journal", "Review your purchases, correct an entry and keep a copy of your data.")
+    purchases = select_month(datetime.now(INDIA_TIME).date())
+    search = st.text_input("Search brand or seller", placeholder="Type a shop or brand")
+    category = st.selectbox("Filter product type", ("All product types", *PRODUCT_TYPES), key="history_category")
+    filtered = [item for item in purchases
+                if search.casefold() in item["brand"].casefold()
+                and (category == "All product types" or item["product_type"] == category)]
+    if filtered:
+        render_table(("Date", "Product type", "Brand or seller", "Price (₹)", "Est. kg CO₂e"), [
+            (item["date"], item["product_type"], item["brand"], f"{item['price']:,.2f}",
+             format_impact(item["impact"]))
+            for item in sorted(filtered, key=lambda value: value["date"], reverse=True)])
+        st.download_button("Download filtered CSV", make_csv(filtered), "shopimpact-purchases.csv", "text/csv")
+        with st.expander("Edit or remove a purchase"):
+            records = {item["id"]: item for item in filtered}
+            selected = st.selectbox("Purchase to change", tuple(records),
+                                    format_func=lambda value: purchase_label(records[value]), key="edit_id")
+            item = records[selected]
+            with st.form(f"edit_{selected}"):
+                product_type = st.selectbox("Correct product type", tuple(PRODUCT_TYPES),
+                                            index=tuple(PRODUCT_TYPES).index(item["product_type"]))
+                price = st.number_input("Correct price (₹)", min_value=0.01, max_value=1e9, value=float(item["price"]))
+                brand = st.text_input("Correct brand or seller", value=item["brand"], max_chars=120)
+                purchased_on = st.date_input("Correct purchase date", value=item["date"],
+                                             min_value=date.min, max_value=date.max)
+                if st.form_submit_button("Save changes"):
+                    try:
+                        updated = make_purchase(product_type, price, brand, purchased_on)
+                        updated["id"] = selected
+                        replacement = [updated if row["id"] == selected else row for row in st.session_state.purchases]
+                        st.session_state.purchases = normalize_purchases(replacement, PRODUCT_TYPES)
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.session_state.selected_month = purchased_on.replace(day=1)
+                        st.session_state.notice = "Purchase updated."
+                        st.rerun()
+            confirmed = st.checkbox("Confirm removal of this purchase", key=f"remove_{selected}")
+            if st.button("Remove purchase", disabled=not confirmed):
+                st.session_state.purchases = [row for row in st.session_state.purchases if row["id"] != selected]
+                st.session_state.notice = "Purchase removed."
+                st.rerun()
+    else:
+        st.info("No purchases match this month and filter.")
+    st.subheader("Keep your journal")
+    st.write("Purchases stay in this session while you move between pages. Download a backup to restore them after a refresh or on another device.")
+    st.download_button("Download backup", make_backup(st.session_state.purchases),
+                       "shopimpact-backup.json", "application/json")
+    with st.expander("Restore a backup", expanded=True, key="restore_panel"):
+        uploaded = st.file_uploader("ShopImpact JSON backup", type=["json"],
+                                    max_upload_size=1, key="backup_file")
+        confirm = st.checkbox("Replace my current journal with this backup", key="confirm_restore")
+        if st.button("Restore journal", disabled=uploaded is None or not confirm):
+            try:
+                restored = load_backup(uploaded.getvalue(), PRODUCT_TYPES)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.session_state.purchases = restored
+                st.session_state.sample_loaded = False
+                st.session_state.selected_month = max(
+                    (row["date"].replace(day=1) for row in restored),
+                    default=datetime.now(INDIA_TIME).date().replace(day=1))
+                noun = "purchase" if len(restored) == 1 else "purchases"
+                st.session_state.notice = f"Restored {len(restored)} {noun}."
+                st.rerun()
+
+
+def about_page():
+    page_heading("Every purchase has a story", "ShopImpact makes everyday shopping choices easier to reflect on.")
+    _, photo = header_assets()
+    copy, visual = st.columns([1.2, 1], gap="large")
+    with copy:
+        st.subheader("About ShopImpact")
+        st.write("ShopImpact is a conscious shopping companion for students and families. Log what you buy, explore a monthly estimate of its carbon impact, compare repair and reuse options, and celebrate progress through botanical Turtle drawings.")
+        st.markdown("**Created by Aaryan Odedra**  \nIBCP Year 1 · CRS Artificial Intelligence  \nPython Programming Summative Assessment · Scenario 1")
+        st.subheader("How the model works")
+        st.write("Estimated kg CO₂e = price in rupees × the product type’s illustrative factor. A ₹400 second-hand clothing purchase has an estimate of 0.60 kg CO₂e.")
+        st.caption("These classroom factors use price as a proxy. Materials, production, transport and actual brand data would be needed for a product footprint assessment. The app records brand labels without assessing brands.")
+    with visual:
+        st.html(f'<img class="about-photo" src="{photo}" alt="A mended green garment and a reusable linen bag in sunlight.">')
+    render_table(("Product type", "Illustrative kg CO₂e per ₹"), [
+        (name, f"{details['factor']:.4f}") for name, details in PRODUCT_TYPES.items()])
+    st.subheader("Your data and the artwork")
+    st.write("Your purchase journal and goals stay in the browser session. JSON backups and CSV reports are downloaded to your device. Dates use India Standard Time. The built-in leaf and sprout share drawing commands with Python Turtle, and the header artwork was generated with ImageGen.")
 
 
 def main():
     st.set_page_config(page_title="ShopImpact | Conscious Shopping", page_icon="🌿", layout="wide")
-    st.session_state.setdefault("purchases", [])
-    st.session_state.setdefault("sample_loaded", False)
     today = datetime.now(INDIA_TIME).date()
-
-    render_header()
-    render_purchase_entry(today)
-    render_dashboard(today)
-    with st.expander("How estimates work"):
-        st.write("Estimated kg CO₂e = price in Indian rupees × the product type's coefficient. "
-                 "These illustrative coefficients are for classroom comparison. Purchases are dated in India Standard Time "
-                 "and stay in this browser session. Displayed figures are rounded to two decimals.")
-        render_table(("Product type", "Illustrative kg CO₂e per ₹"), [
-            (product_type, f"{details['factor']:.4f}")
-            for product_type, details in PRODUCT_TYPES.items()
-        ])
+    st.session_state.setdefault("purchases", [])
+    st.session_state.purchases = normalize_purchases(st.session_state.purchases, PRODUCT_TYPES)
+    st.session_state.setdefault("sample_loaded", False)
+    st.session_state.setdefault("selected_month", st.session_state.get("month", today.replace(day=1)))
+    st.session_state.setdefault("monthly_goals", {"spend": 5000.0, "impact": 30.0})
+    st.session_state.setdefault("purchase_draft", {
+        "product_type": st.session_state.get("product_type", "New clothing"),
+        "price": st.session_state.get("price"),
+        "brand": st.session_state.get("brand", ""),
+        "date": today,
+    })
+    page = st.navigation([
+        st.Page(tracker_page, title="Tracker", default=True),
+        st.Page(choices_page, title="Greener choices", url_path="choices"),
+        st.Page(progress_page, title="Progress", url_path="progress"),
+        st.Page(history_page, title="Purchase history", url_path="history"),
+        st.Page(about_page, title="About", url_path="about"),
+    ], position="top")
+    render_shell()
+    if "notice" in st.session_state:
+        st.success(st.session_state.pop("notice"))
+    page.run()
+    st.html('<footer class="app-footer">ShopImpact · Conscious shopping by Aaryan Odedra</footer>')
 
 
 # Embedded header assets for the single-file deployment.
@@ -594,7 +941,7 @@ def main():
 # FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 # OTHER DEALINGS IN THE FONT SOFTWARE.
 
-HEADER_CSS = '@font-face {\n    font-family: "ShopImpact Baskervville";\n    src: url("FONT_REGULAR") format("woff2");\n    font-style: normal;\n    font-weight: 400;\n    font-display: swap;\n}\n@font-face {\n    font-family: "ShopImpact Baskervville";\n    src: url("FONT_ITALIC") format("woff2");\n    font-style: italic;\n    font-weight: 400;\n    font-display: swap;\n}\n:root {\n    --paper: #f8f6ee;\n    --card: #fffef8;\n    --fern: #244a38;\n    --ink: #24372a;\n    --muted: #596653;\n    --line: #d8d9c8;\n    --sage: #eaf0de;\n    --serif: "ShopImpact Baskervville", Georgia, serif;\n}\n.stApp { background-color: var(--paper); color: var(--ink); }\n[data-testid="stHeader"] { background: transparent; }\n.stMainBlockContainer.block-container { max-width: 1350px; padding: 3.1rem clamp(1.2rem, 5vw, 5rem) 3.4rem; }\n.stMainBlockContainer > [data-testid="stVerticalBlock"] { gap: 1.35rem; }\n.journal-top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0 0 1.15rem; }\n.wordmark { display: inline-flex; align-items: center; gap: .55rem; color: #264832; font: 400 1.85rem/1 var(--serif); letter-spacing: -.075em; }\n.brand-leaf { display: inline-block; position: relative; width: 22px; height: 23px; }\n.brand-leaf::before, .brand-leaf::after { content: ""; position: absolute; background: #537753; }\n.brand-leaf::before { width: 15px; height: 22px; right: 0; top: 0; border-radius: 90% 0 90% 0; transform: rotate(8deg); }\n.brand-leaf::after { width: 8px; height: 13px; left: 0; bottom: 0; border-radius: 0 80% 0 80%; background: #97a466; }\n.journal-top nav { display: flex; gap: clamp(.9rem, 2.5vw, 2.5rem); }\n.journal-top nav a { color: #3c5041; font-size: .94rem; text-decoration: none; padding: .2rem 0; border-bottom: 1px solid transparent; }\n.journal-top nav a:hover, .journal-top nav a:focus-visible { color: #23412a; border-color: currentColor; }\n.journal-hero {\n    display: grid; grid-template-columns: 1fr 1.04fr; isolation: isolate; overflow: hidden;\n    background: #e6ebd9; border-radius: 20px; min-height: 292px; margin-bottom: .1rem;\n}\n.hero-copy { align-self: center; padding: clamp(1.8rem, 3vw, 3.1rem) clamp(1.8rem, 3.8vw, 3.7rem); }\n.journal-hero h1 { margin: 0; padding: 0; font: 400 clamp(3.05rem, 5vw, 4.7rem)/.97 var(--serif); color: #203d2d; letter-spacing: -.065em; }\n.journal-hero h1 em { font-weight: 400; color: #4b6845; }\n.journal-hero p { color: #41533f; font-size: 1.04rem; line-height: 1.4; max-width: 34ch; margin: 1rem 0 0; }\n.byline { color: #43563f; font-size: .86rem; line-height: 1.35; margin-top: 1.1rem; display: flex; align-items: flex-start; gap: .6rem; }\n.byline::before { content: ""; display: inline-block; flex: 0 0 1.35rem; height: 1px; margin-top: .65em; background: #7a8a6f; }\n.byline span { display: block; }\n.hero-photo { width: 100%; height: 0; min-height: 100%; object-fit: cover; object-position: 58% 50%; display: block; }\n.st-key-entry_card, .st-key-alternatives_card, .st-key-month_card, .st-key-badges_card {\n    border: 1px solid var(--line) !important; border-radius: 15px !important; padding: clamp(1.05rem, 1.8vw, 1.7rem) !important;\n    background: var(--card); gap: .72rem !important;\n}\n.st-key-entry_card h3, .st-key-month_card h3, .st-key-badges_card h3, .advice-heading h2 {\n    margin: 0; padding: 0; font: 400 clamp(1.6rem, 2.4vw, 2.15rem)/1.15 var(--serif); color: var(--ink); letter-spacing: -.055em;\n}\n.st-key-entry_card h3, .st-key-month_card h3, .st-key-badges_card h3 { margin-bottom: .35rem; }\n.st-key-entry_card [data-testid="stWidgetLabel"] p, .st-key-month_card [data-testid="stWidgetLabel"] p {\n    font-size: .86rem; font-weight: 600; color: #41523e;\n}\n.stMainBlockContainer [data-testid="stCaptionContainer"] { opacity: 1; }\n.stMainBlockContainer [data-testid="stCaptionContainer"] p {\n    color: var(--muted); line-height: 1.45; font-size: .85rem;\n    opacity: 1;\n}\n.st-key-entry_card [data-baseweb="input"], .st-key-entry_card [data-baseweb="select"] > div,\n.st-key-month_card [data-baseweb="select"] > div, .st-key-entry_card [data-testid="stNumberInputContainer"] {\n    border-color: #d5dbca; background-color: #f4f5ec; border-radius: 8px;\n}\n.st-key-estimate_strip {\n    background-color: #eef2e4; border: 1px solid #e1e5d6; border-radius: 10px;\n    padding: .72rem .9rem !important; margin-top: .18rem;\n}\n.st-key-estimate_strip [data-testid="stMetricValue"], .st-key-monthly_totals [data-testid="stMetricValue"] {\n    font: 400 clamp(1.2rem, 2vw, 1.85rem)/1.2 var(--serif); color: var(--fern); font-variant-numeric: lining-nums tabular-nums; letter-spacing: -.045em;\n}\n.st-key-monthly_totals [data-testid="stMetricValue"] div { white-space: normal; overflow-wrap: anywhere; }\n.st-key-log_purchase button { border-radius: 100px; background: #28553d; border-color: #28553d; min-height: 2.7rem; }\n.st-key-log_purchase button:hover { background: #1d422f; border-color: #1d422f; }\n.st-key-log_purchase button p { font-weight: 600; }\n.st-key-alternatives_card { background: #254b39; border-color: #254b39 !important; color: #fcfbef; }\n.advice-heading { display: flex; align-items: center; justify-content: space-between; gap: .65rem; }\n.advice-heading h2 { color: #fcfbec; }\n.advice-art { flex: 0 0 55px; }\n.advice-art img { display: block; width: 100%; height: auto; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] p,\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] li,\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] strong { color: #f4f6ea; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] ul { padding-left: 1.05rem; margin: 0; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] li { padding-left: .1rem; line-height: 1.38; }\n.st-key-alternatives_card li::marker { color: #c5ce93; }\n.st-key-alternatives_card [data-testid="stCaptionContainer"] p { color: #e2ead6; }\n.st-key-journal_tip { padding-top: .72rem !important; border-top: 1px solid #55725b; }\n.st-key-journal_tip [data-testid="stCaptionContainer"] p { color: #f0ecd2; font-size: .94rem; }\n.st-key-monthly_totals { background: #f2f2e6; border-radius: 10px; padding: .95rem !important; }\n.st-key-load_sample button { border: 1px solid #c7d3bd; border-radius: 99px; color: #345239; background: #f7f8ef; }\n.st-key-load_sample button:disabled { color: #52604e; opacity: .76; }\n.st-key-badges_card { background: #edf0e3; border-color: #d4ddc7 !important; }\n.specimens { display: flex; align-items: center; justify-content: center; gap: 1rem; margin: .15rem 0; padding: .6rem;\n    background: #f7f7eb; border-radius: 10px; }\n.specimens img { width: min(35%, 104px); height: auto; }\n@media (prefers-reduced-motion: no-preference) {\n    .specimens img { animation: open-leaf .5s ease-out both; }\n    @keyframes open-leaf { from { transform: translateY(4px) rotate(-3deg); opacity: .3; } to { transform: none; opacity: 1; } }\n}\n.st-key-badges_card [data-testid="stAlertContainer"] { border-radius: 7px; padding: .4rem .7rem; }\n.st-key-badges_card [data-testid="stAlertContainer"] p { font-size: .85rem; }\nul.impact-chart { margin: .2rem 0; list-style: none; padding: 0; display: grid; gap: .64rem; }\n.impact-chart li { display: grid; grid-template-columns: minmax(6.8rem, 1fr) 1.3fr auto; gap: .7rem; align-items: center; font-size: .91rem; padding: 0; }\n.impact-chart .track { background: #ecede0; height: .56rem; border-radius: 1rem; }\n.impact-chart .bar { display: block; height: 100%; border-radius: inherit; background: #506f4d; }\n.impact-chart li:nth-child(2) .bar { background: #68805a; }\n.impact-chart li:nth-child(3) .bar { background: #788858; }\n.impact-chart li:nth-child(4) .bar { background: #8f986b; }\n.impact-chart li:nth-child(n+5) .bar { background: #a2986c; }\n.impact-chart strong { min-width: 2.8rem; text-align: right; font-variant-numeric: tabular-nums; }\n.table-scroll { max-width: 100%; overflow-x: auto; }\ntable.shopimpact-table { width: 100%; border-collapse: collapse; font-size: .88rem; }\n.shopimpact-table td, .shopimpact-table th { padding: .5rem .65rem; border-bottom: 1px solid #daddcd; text-align: left; }\n.shopimpact-table th { background: #eaf0df; }\n.shopimpact-table tbody tr:nth-child(even) { background: #f7f7ef; }\n.stMainBlockContainer :is(h2,h3)[id] { scroll-margin-top: 4rem; }\n@media (max-width: 800px) {\n    .stMainBlockContainer.block-container { padding-left: 1.2rem; padding-right: 1.2rem; }\n    .hero-copy { padding: 1.75rem; }\n    .journal-hero h1 { font-size: 3.2rem; }\n}\n@media (max-width: 640px) {\n    .stMainBlockContainer.block-container { padding: 3rem .9rem 2rem; }\n    .journal-top { flex-wrap: wrap; gap: .65rem; padding-bottom: .85rem; }\n    .wordmark { font-size: 1.5rem; gap: .22rem; }\n    .brand-leaf { transform: scale(.8); }\n    .journal-top nav { gap: .66rem; }\n    .journal-top nav a { font-size: .79rem; }\n    .journal-hero { grid-template-columns: 1fr; border-radius: 14px; }\n    .journal-hero h1 { font-size: clamp(2.7rem, 14.5vw, 3.55rem); }\n    .journal-hero .hero-photo { height: 154px; min-height: 0; object-position: 50% 50%; }\n    .hero-copy { padding: 1.5rem 1.35rem 1.25rem; }\n    .journal-hero p { margin-top: .6rem; font-size: .99rem; }\n    .byline { margin-top: .7rem; }\n    .st-key-estimate_strip [data-testid="stHorizontalBlock"], .st-key-monthly_totals [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .65rem; }\n    .st-key-estimate_strip [data-testid="stColumn"], .st-key-monthly_totals [data-testid="stColumn"] { min-width: 0; flex: 1 1 0; }\n    .st-key-monthly_totals { padding: .7rem !important; }\n    .st-key-monthly_totals [data-testid="stMetricValue"] { font-size: 1.18rem; }\n    .st-key-estimate_strip [data-testid="stMetricValue"] { font-size: 1.3rem; }\n    .impact-chart li { grid-template-columns: minmax(6rem,1.2fr) 1fr auto; gap: .4rem; }\n}\n'
+HEADER_CSS = '@font-face {\n    font-family: "ShopImpact Baskervville";\n    src: url("FONT_REGULAR") format("woff2");\n    font-style: normal;\n    font-weight: 400;\n    font-display: swap;\n}\n@font-face {\n    font-family: "ShopImpact Baskervville";\n    src: url("FONT_ITALIC") format("woff2");\n    font-style: italic;\n    font-weight: 400;\n    font-display: swap;\n}\n:root {\n    --paper: #f8f6ee;\n    --card: #fffef8;\n    --fern: #244a38;\n    --ink: #24372a;\n    --muted: #596653;\n    --line: #d8d9c8;\n    --sage: #eaf0de;\n    --serif: "ShopImpact Baskervville", Georgia, serif;\n}\n.stApp { background-color: var(--paper); color: var(--ink); }\n.stApp { color-scheme: light; }\n.stMainBlockContainer [data-testid="stWidgetLabel"] p,\n.stMainBlockContainer [data-testid="stMetricLabel"] p { color: var(--ink); }\n.stMainBlockContainer [data-baseweb="input"],\n.stMainBlockContainer [data-testid="stNumberInputContainer"],\n.stMainBlockContainer [data-baseweb="base-input"] { background-color: #f4f5ec; color: var(--ink); }\n.stMainBlockContainer input { color: var(--ink); -webkit-text-fill-color: var(--ink); }\n.stMainBlockContainer [data-baseweb="select"] > div > div { color: var(--ink); }\n[data-testid="stHeader"] { background: transparent; }\n[data-testid="stHeader"] { background: #f8f6ee; }\n[data-testid="stTopNavLink"], [data-testid="stTopNavLink"] * { color: #24372a; }\n[data-testid="stTopNavLink"]:hover { background: #e6ebd9; }\n[data-testid="stTopNavPopover"] button { color: #24372a; }\n.stMainBlockContainer button[kind="secondary"] {\n    background-color: #fffef8; border-color: #cbd3c0; color: #294634;\n}\n.stMainBlockContainer button[kind="secondary"] p { color: #294634; }\n.stMainBlockContainer button:disabled p { color: #65715e; }\n.stMainBlockContainer [data-testid="stNumberInputContainer"] button { background: #e9eddf; color: #24372a; }\n.stMainBlockContainer [data-baseweb="select"] svg { color: #24372a; fill: #24372a; }\n.stMainBlockContainer.block-container { max-width: 1350px; padding: 3.1rem clamp(1.2rem, 5vw, 5rem) 3.4rem; }\n.stMainBlockContainer > [data-testid="stVerticalBlock"] { gap: 1.35rem; }\n.journal-top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0 0 1.15rem; }\n.wordmark { display: inline-flex; align-items: center; gap: .55rem; color: #264832; font: 400 1.85rem/1 var(--serif); letter-spacing: -.075em; }\n.brand-leaf { display: inline-block; position: relative; width: 22px; height: 23px; }\n.brand-leaf::before, .brand-leaf::after { content: ""; position: absolute; background: #537753; }\n.brand-leaf::before { width: 15px; height: 22px; right: 0; top: 0; border-radius: 90% 0 90% 0; transform: rotate(8deg); }\n.brand-leaf::after { width: 8px; height: 13px; left: 0; bottom: 0; border-radius: 0 80% 0 80%; background: #97a466; }\n.journal-top nav { display: flex; gap: clamp(.9rem, 2.5vw, 2.5rem); }\n.journal-top nav a { color: #3c5041; font-size: .94rem; text-decoration: none; padding: .2rem 0; border-bottom: 1px solid transparent; }\n.journal-top nav a:hover, .journal-top nav a:focus-visible { color: #23412a; border-color: currentColor; }\n.journal-hero {\n    display: grid; grid-template-columns: 1fr 1.04fr; isolation: isolate; overflow: hidden;\n    background: #e6ebd9; border-radius: 20px; min-height: 292px; margin-bottom: .1rem;\n}\n.hero-copy { align-self: center; padding: clamp(1.8rem, 3vw, 3.1rem) clamp(1.8rem, 3.8vw, 3.7rem); }\n.journal-hero h1 { margin: 0; padding: 0; font: 400 clamp(3.05rem, 5vw, 4.7rem)/.97 var(--serif); color: #203d2d; letter-spacing: -.065em; }\n.journal-hero h1 em { font-weight: 400; color: #4b6845; }\n.journal-hero p { color: #41533f; font-size: 1.04rem; line-height: 1.4; max-width: 34ch; margin: 1rem 0 0; }\n.byline { color: #43563f; font-size: .86rem; line-height: 1.35; margin-top: 1.1rem; display: flex; align-items: flex-start; gap: .6rem; }\n.byline::before { content: ""; display: inline-block; flex: 0 0 1.35rem; height: 1px; margin-top: .65em; background: #7a8a6f; }\n.byline span { display: block; }\n.hero-photo { width: 100%; height: 0; min-height: 100%; object-fit: cover; object-position: 58% 50%; display: block; }\n.st-key-entry_card, .st-key-alternatives_card, .st-key-month_card, .st-key-badges_card {\n    border: 1px solid var(--line) !important; border-radius: 15px !important; padding: clamp(1.05rem, 1.8vw, 1.7rem) !important;\n    background: var(--card); gap: .72rem !important;\n}\n.st-key-entry_card h3, .st-key-month_card h3, .st-key-badges_card h3, .advice-heading h2 {\n    margin: 0; padding: 0; font: 400 clamp(1.6rem, 2.4vw, 2.15rem)/1.15 var(--serif); color: var(--ink); letter-spacing: -.055em;\n}\n.st-key-entry_card h3, .st-key-month_card h3, .st-key-badges_card h3 { margin-bottom: .35rem; }\n.st-key-entry_card [data-testid="stWidgetLabel"] p, .st-key-month_card [data-testid="stWidgetLabel"] p {\n    font-size: .86rem; font-weight: 600; color: #41523e;\n}\n.stMainBlockContainer [data-testid="stCaptionContainer"] { opacity: 1; }\n.stMainBlockContainer [data-testid="stCaptionContainer"] p {\n    color: var(--muted); line-height: 1.45; font-size: .85rem;\n    opacity: 1;\n}\n.st-key-entry_card [data-baseweb="input"], .st-key-entry_card [data-baseweb="select"] > div,\n.st-key-month_card [data-baseweb="select"] > div, .st-key-entry_card [data-testid="stNumberInputContainer"] {\n    border-color: #d5dbca; background-color: #f4f5ec; border-radius: 8px;\n}\n.st-key-estimate_strip {\n    background-color: #eef2e4; border: 1px solid #e1e5d6; border-radius: 10px;\n    padding: .72rem .9rem !important; margin-top: .18rem;\n}\n.st-key-estimate_strip [data-testid="stMetricValue"], .st-key-monthly_totals [data-testid="stMetricValue"] {\n    font: 400 clamp(1.2rem, 2vw, 1.85rem)/1.2 var(--serif); color: var(--fern); font-variant-numeric: lining-nums tabular-nums; letter-spacing: -.045em;\n}\n.st-key-monthly_totals [data-testid="stMetricValue"] div { white-space: normal; overflow-wrap: anywhere; }\n.st-key-log_purchase button { border-radius: 100px; background: #28553d; border-color: #28553d; min-height: 2.7rem; }\n.st-key-log_purchase button:hover { background: #1d422f; border-color: #1d422f; }\n.st-key-log_purchase button p { font-weight: 600; }\n.st-key-estimate_strip .st-key-log_purchase button p { color: #fffbed; }\n.st-key-estimate_strip [data-testid="stMetricValue"] > div { font: inherit; }\n.st-key-alternatives_card { background: #254b39; border-color: #254b39 !important; color: #fcfbef; }\n.advice-heading { display: flex; align-items: center; justify-content: space-between; gap: .65rem; }\n.advice-heading h2 { color: #fcfbec; }\n.st-key-alternatives_card .advice-heading h2 { color: #fcfbec; }\n.advice-art { flex: 0 0 55px; }\n.advice-art img { display: block; width: 100%; height: auto; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] p,\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] li,\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] strong { color: #f4f6ea; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] ul { padding-left: 1.05rem; margin: 0; }\n.st-key-alternatives_card [data-testid="stMarkdownContainer"] li { padding-left: .1rem; line-height: 1.38; }\n.st-key-alternatives_card li::marker { color: #c5ce93; }\n.st-key-alternatives_card [data-testid="stCaptionContainer"] p { color: #e2ead6; }\n.st-key-journal_tip { padding-top: .72rem !important; border-top: 1px solid #55725b; }\n.st-key-journal_tip [data-testid="stCaptionContainer"] p { color: #f0ecd2; font-size: .94rem; }\n.st-key-monthly_totals { background: #f2f2e6; border-radius: 10px; padding: .95rem !important; }\n.st-key-load_sample button { border: 1px solid #c7d3bd; border-radius: 99px; color: #345239; background: #f7f8ef; }\n.st-key-load_sample button:disabled { color: #52604e; opacity: .76; }\n.st-key-badges_card { background: #edf0e3; border-color: #d4ddc7 !important; }\n.specimens { display: flex; align-items: center; justify-content: center; gap: 1rem; margin: .15rem 0; padding: .6rem;\n    background: #f7f7eb; border-radius: 10px; }\n.specimens img { width: min(35%, 104px); height: auto; }\n@media (prefers-reduced-motion: no-preference) {\n    .specimens img { animation: open-leaf .5s ease-out both; }\n    @keyframes open-leaf { from { transform: translateY(4px) rotate(-3deg); opacity: .3; } to { transform: none; opacity: 1; } }\n}\n.st-key-badges_card [data-testid="stAlertContainer"] { border-radius: 7px; padding: .4rem .7rem; }\n.st-key-badges_card [data-testid="stAlertContainer"] p { font-size: .85rem; }\nul.impact-chart { margin: .2rem 0; list-style: none; padding: 0; display: grid; gap: .64rem; }\n.impact-chart li { display: grid; grid-template-columns: minmax(6.8rem, 1fr) 1.3fr auto; gap: .7rem; align-items: center; font-size: .91rem; padding: 0; }\n.impact-chart .track { background: #ecede0; height: .56rem; border-radius: 1rem; }\n.impact-chart .bar { display: block; height: 100%; border-radius: inherit; background: #506f4d; }\n.impact-chart li:nth-child(2) .bar { background: #68805a; }\n.impact-chart li:nth-child(3) .bar { background: #788858; }\n.impact-chart li:nth-child(4) .bar { background: #8f986b; }\n.impact-chart li:nth-child(n+5) .bar { background: #a2986c; }\n.impact-chart strong { min-width: 2.8rem; text-align: right; font-variant-numeric: tabular-nums; }\n.table-scroll { max-width: 100%; overflow-x: auto; }\ntable.shopimpact-table { width: 100%; border-collapse: collapse; font-size: .88rem; }\n.shopimpact-table td, .shopimpact-table th { padding: .5rem .65rem; border-bottom: 1px solid #daddcd; text-align: left; }\n.shopimpact-table th { background: #eaf0df; }\n.shopimpact-table tbody tr:nth-child(even) { background: #f7f7ef; }\n.stMainBlockContainer :is(h2,h3)[id] { scroll-margin-top: 4rem; }\n.masthead-credit { color: #596653; font-size: .85rem; }\n.page-heading { margin: .3rem 0 1rem; max-width: 55rem; }\n.page-heading h1 { font: 400 clamp(2.4rem, 5vw, 3.8rem)/1.08 var(--serif); letter-spacing: -.055em; padding: 0; color: #244a38; }\n.page-heading p { color: #596653; font-size: 1.05rem; max-width: 60ch; margin-top: .65rem; }\n.about-photo { width: 100%; max-height: 390px; object-fit: cover; border-radius: 15px; }\n.app-footer { border-top: 1px solid #d8d9c8; padding-top: 1.1rem; margin-top: 1.8rem; color: #596653; font-size: .84rem; }\n.stMainBlockContainer h2, .stMainBlockContainer h3 { font-family: var(--serif); font-weight: 400; color: #244a38; letter-spacing: -.035em; }\n.st-key-comparison_card { border-radius: 15px; background: var(--card); padding: 1.35rem; }\n.stMainBlockContainer [data-baseweb="select"] { color: #24372a; }\n.stMainBlockContainer [data-baseweb="select"] > div { background: #f4f5ec; color: #24372a; }\n.stMainBlockContainer [data-baseweb="select"] [data-testid="stMarkdownContainer"] { color: #24372a; }\n.stMainBlockContainer [data-baseweb="select"] input { color: #24372a; -webkit-text-fill-color: #24372a; }\n.st-key-estimate_strip [data-testid="stMarkdownContainer"] p { font-size: .9rem; color: #344f34; }\n[data-testid="stMetricValue"] { font-size: clamp(1.15rem, 2.4vw, 1.8rem); color: var(--fern); }\n[data-testid="stMetricValue"] > div { color: inherit; }\n@media (max-width: 800px) {\n    .stMainBlockContainer.block-container { padding-left: 1.2rem; padding-right: 1.2rem; }\n    .hero-copy { padding: 1.75rem; }\n    .journal-hero h1 { font-size: 3.2rem; }\n}\n@media (max-width: 640px) {\n    .stMainBlockContainer.block-container { padding: 4.8rem .9rem 2rem; }\n    .journal-top { flex-wrap: wrap; gap: .65rem; padding-bottom: .85rem; }\n    .wordmark { font-size: 1.5rem; gap: .22rem; }\n    .brand-leaf { transform: scale(.8); }\n    .journal-top nav { gap: .66rem; }\n    .journal-top nav a { font-size: .79rem; }\n    .journal-hero { grid-template-columns: 1fr; border-radius: 14px; }\n    .journal-hero h1 { font-size: clamp(2.7rem, 14.5vw, 3.55rem); }\n    .journal-hero .hero-photo { height: 154px; min-height: 0; object-position: 50% 50%; }\n    .hero-copy { padding: 1.5rem 1.35rem 1.25rem; }\n    .journal-hero p { margin-top: .6rem; font-size: .99rem; }\n    .byline { margin-top: .7rem; }\n    .st-key-estimate_strip [data-testid="stHorizontalBlock"], .st-key-monthly_totals [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: .65rem; }\n    .st-key-estimate_strip [data-testid="stColumn"], .st-key-monthly_totals [data-testid="stColumn"] { min-width: 0; flex: 1 1 0; }\n    .st-key-monthly_totals { padding: .7rem !important; }\n    .st-key-monthly_totals [data-testid="stMetricValue"] { font-size: 1.18rem; }\n    .st-key-monthly_totals [data-testid="stHorizontalBlock"] { flex-direction: column; }\n    .st-key-monthly_totals [data-testid="stColumn"] { flex: 1 1 auto; width: 100%; }\n    .st-key-estimate_strip [data-testid="stMetricValue"] { font-size: 1.3rem; }\n    .impact-chart li { grid-template-columns: minmax(6rem,1.2fr) 1fr auto; gap: .4rem; }\n    .masthead-credit { max-width: 10.5rem; font-size: .72rem; text-align: right; }\n    .page-heading h1 { font-size: 2.45rem; }\n}\n'
 
 FONT_REGULAR = (
     'd09GMgABAAAAAEaoABIAAAAAp8AAAEZAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGoFuG7pAHIhqBmA/U1RBVEgAhGQRCAqB'
